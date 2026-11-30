@@ -1,5 +1,7 @@
 # lakehouse-reference
 
+[![ci](https://github.com/andrew-myers-collab/lakehouse-reference/actions/workflows/ci.yml/badge.svg)](https://github.com/andrew-myers-collab/lakehouse-reference/actions/workflows/ci.yml)
+
 A small team often wants a lakehouse on Azure Databricks with Unity Catalog,
 but most examples are either a click-through tutorial or a large enterprise
 landing zone. This repository is a reference design between those two: one
@@ -8,10 +10,11 @@ bronze, silver and gold schemas, a serverless pipeline deployed with a
 Databricks Asset Bundle, and grants for two groups. The business rules live
 in plain Python functions, so you can test them on a laptop without Spark.
 
-**Not deployed. Not validated.** The Terraform has not run `init`, `validate`
-or `plan`, and the bundle has not run `databricks bundle validate` or
-`deploy`. No live Azure subscription or Databricks workspace was used. Treat
-the infrastructure code as a reviewed starting point, not as tested code.
+**Not deployed.** The GitHub Actions workflow runs `terraform init -backend=false` and
+`terraform validate` on each push, so the Terraform is checked for syntax and provider schema. It has
+not run `plan` or `apply`. The bundle has not run `databricks bundle validate` or `deploy`. No live
+Azure subscription or Databricks workspace was used. Treat the infrastructure code as a reviewed
+starting point, not as deployed code.
 
 All data in this repository is synthetic. Every customer, SKU and order ID is fake.
 

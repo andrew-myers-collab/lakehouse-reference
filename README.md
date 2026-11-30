@@ -20,13 +20,15 @@ All data in this repository is synthetic. Every customer, SKU and order ID is fa
 Needs Python 3.10 or later. No packages to install.
 
 ```
-py -3 demo.py                                  # generate data, run bronze -> silver -> gold
-py -3 -m unittest discover -s tests -v         # 19 tests
+py -3 demo.py                                  # generate data, run both parts, write out/
+py -3 -m unittest discover -s tests -v         # 71 tests
 ```
 
 On macOS or Linux, use `python3` in place of `py -3`.
 
 ## Sample output
+
+Part 1, the single-batch run:
 
 ```
 bronze    514 records  (written to sample_data\orders.jsonl)
@@ -53,25 +55,137 @@ gold.customer_summary (top 3)
   CUST-SAMPLE-LAB          50 orders    13,427.50
 ```
 
+Part 2, the same data through the contract, expectations, incremental merge,
+customer dimension and run summary (abridged):
+
+```
+contract orders.v1 on bronze after batch2: 559 checked, 21 invalid (3.8%), breached at 10%: no
+     1  $.promo_code additionalProperties
+     7  $.status enum
+  ...
+quality expectations, batch2 (batch1 had 0 quarantined)
+  expectation             action  failed  pass rate
+  amount_not_negative     fail         0    100.00%
+  amount_matches_price    fail         0    100.00%
+  order_not_after_ingest  drop         1     97.73%
+  quantity_within_limit   drop         1     97.73%
+  quantity_typical        warn         2     95.45%
+  input 44, kept 42, quarantined 2
+
+incremental merge (late = order_ts more than 3 days behind the newest order_ts in silver)
+  batch1         ingest watermark 2026-01-15T00:00:00Z  new 514  ins 485  upd   0  stale   0  late  0
+  batch2         ingest watermark 2026-01-20T00:00:00Z  new  45  ins  22  upd  20  stale   0  late 25
+  replay batch2  ingest watermark 2026-01-20T00:00:00Z  new   0  ins   0  upd   0  stale   0  late  0
+  full replay    ingest watermark 2026-01-20T00:00:00Z  new 559  ins   0  upd   0  stale  21  late  0
+
+gold.dim_customer (type 2): 11 rows, 9 current
+  sk  2  CUST-DEMO-EAST  EAST  2026-01-01 .. 2026-01-20
+  sk 10  CUST-DEMO-EAST  NORTH 2026-01-20 .. open
+
+run summary (row counts per layer)
+  batch            bronze    new reject   quar  merge    ins    upd  stale   late silver
+  batch1              514    514     15      0    499    485      0      0      0    485
+  batch2              559     45      1      2     42     22     20      0     25    507
+  replay batch2       559      0      0      0      0      0      0      0      0    507
+  full replay         559    559     16      2    541      0      0     21      0    507
+  reconciliation: 40/40 checks ok
+```
+
 ## Layout
 
 | Path | What it is |
 |------|------------|
 | `src/lakehouse/transforms.py` | Pure Python rules for bronze, silver and gold |
-| `src/lakehouse/generate_orders.py` | Seeded generator for synthetic orders, with dirty rows and duplicates |
+| `src/lakehouse/generate_orders.py` | Seeded generator for synthetic orders, a second late batch, and customer snapshots |
+| `src/lakehouse/contract.py` | JSON Schema subset validator for the producer contract |
+| `src/lakehouse/quality.py` | Expectations (warn, drop, fail), quarantine and quality report |
+| `src/lakehouse/incremental.py` | Watermark, idempotent merge, stale and late-arrival rules |
+| `src/lakehouse/scd2.py` | Type 2 customer dimension |
+| `src/lakehouse/lineage.py` | Dataset definitions and the Mermaid lineage generator |
+| `src/lakehouse/run_summary.py` | Per-layer row counts and reconciliation checks |
+| `contracts/orders.schema.json` | The order data contract |
+| `docs/lineage.md` | Generated lineage diagram |
 | `src/pipelines/orders_pipeline.py` | Lakeflow Declarative Pipeline that calls the same rules |
 | `databricks.yml`, `resources/` | Asset Bundle: serverless pipeline plus a paused daily job |
 | `terraform/` | Resource group, ADLS Gen2, access connector, workspace, Unity Catalog objects, grants, optional NCC |
 | `docs/architecture.md` | Mermaid diagram, table list and grant matrix |
 | `docs/serverless-firewalled-storage.md` | Why serverless gets a 403 on firewalled storage, and the NCC fix |
 | `tests/` | `unittest` tests for the transforms and the generator |
-| `demo.py` | One-command local run with row reconciliation |
+| `demo.py` | One-command local run with row reconciliation; part 2 writes reports to `out/` |
+
+## Features
+
+All six run in `py -3 demo.py` (part 2) and are called from
+`src/pipelines/orders_pipeline.py`. Only the pure Python is tested.
+
+### Data contract
+
+`contracts/orders.schema.json` is a JSON Schema (draft 2020-12 subset) for
+the raw order payload. `contract.load` refuses any keyword it does not
+support, so a contract never passes by accident. `contract.check_batch`
+returns counts per rule and a `breached` flag against a violation-rate
+limit; the caller decides to stop. The demo runs it in report mode with a
+10% limit. In the pipeline, `bronze.orders_contract_violations` reads the
+raw JSON lines (bronze keeps every value as a string, so it cannot check
+JSON types) and stores the errors per line.
+
+### Quality expectations, quarantine and report
+
+`quality.EXPECTATIONS` holds each rule twice: SQL for the pipeline
+decorators and a Python predicate for local runs. `warn` keeps the row,
+`drop` sends it to the quarantine list with the names it broke, and `fail`
+raises `ExpectationFailed` with the report attached. The report gives
+failures and pass rate per rule. The demo writes `out/quality_report.json`
+and `out/quarantine.jsonl`. The pipeline uses `expect_all`,
+`expect_all_or_drop` and `expect_all_or_fail` on the `orders_clean` view and
+fills `silver.orders_quarantine` with `quality.failed_expectations`.
+
+### Incremental merge with watermark and late arrivals
+
+`incremental.select_new` takes only bronze rows ingested after the stored
+watermark. `incremental.merge` upserts by `order_id`. A row with an older
+`ingested_at` than the stored row is skipped as stale, so a replay cannot
+move data back. Late rows (order_ts more than 3 days behind the newest
+order_ts already in silver) are merged, not dropped, and their dates are
+reported as reopened gold days. The demo runs four passes: batch 1, batch 2,
+a replay of batch 2 (nothing new), and a full replay with the watermark reset
+(nothing changes, 21 stale rows skipped). A first load into an empty target
+gives exactly the `transforms.to_silver` result. In the pipeline,
+`silver.orders` is an auto CDC flow on the same key and sequence column, and
+`silver.orders_late` uses `incremental.is_late`.
+
+### Type 2 customer dimension
+
+`scd2.apply_snapshot` compares a customer snapshot with the current rows.
+New keys insert. A change to `name`, `region` or `tier` closes the old row
+and opens a new one. Equal rows do nothing, so a replay is a no-op. A
+snapshot older than the latest change raises. Keys missing from a snapshot
+stay open unless `close_missing=True`. `scd2.as_of` returns the row valid on
+a date. The pipeline builds `gold.dim_customer` one customer at a time with
+`scd2.build_history`; a test shows this gives the same rows as the
+whole-table build.
+
+### Lineage diagram
+
+`lineage.TRANSFORMS` lists each pipeline dataset with its inputs, rule and
+comment. The pipeline takes names and comments from `lineage.table_args`.
+One test parses the pipeline file and fails if its reads differ from the
+definitions. Another fails if [docs/lineage.md](docs/lineage.md) is stale.
+Regenerate it with `cd src && py -3 -m lakehouse.lineage --out ../docs/lineage.md`.
+
+### Run summary with reconciliation
+
+`run_summary.layer_counts` collects counts for one batch, and
+`run_summary.reconcile` turns them into ten checks, for example
+`new = rejects + quality input`, `silver after = before + inserted` and
+`gold daily revenue = silver revenue`. The demo prints one line per pass,
+stops if any check fails, and writes `out/run_summary.json`.
 
 ## Deploy outline (not tested)
 
 1. `cd terraform`, copy `terraform.tfvars.example` to `terraform.tfvars`, fill in real values.
 2. `terraform init`, then `terraform apply -target=azurerm_databricks_workspace.this`, then `terraform apply`.
-3. Upload the generated files: `databricks fs cp sample_data/orders.jsonl dbfs:/Volumes/demo_lakehouse/bronze/landing/orders/`.
+3. Upload the generated files: `databricks fs cp sample_data/orders.jsonl dbfs:/Volumes/demo_lakehouse/bronze/landing/orders/`, and the `customers_*.jsonl` files to `.../landing/customers/`.
 4. Set the workspace host in `databricks.yml`, then `databricks bundle deploy -t dev` and `databricks bundle run orders_pipeline -t dev`.
 
 ## Design notes
@@ -101,6 +215,12 @@ gold.customer_summary (top 3)
 - The NCC private endpoint connections need manual approval on the storage account.
 - In Spark, ties on `_ingested_at` during dedupe are not ordered. The local function keeps the last row.
 - The Spark gold code is not tested. Only the pure Python rules are.
+- The SQL and Python forms of each expectation are kept in step by hand. No test runs the SQL.
+- The contract validator supports a subset of JSON Schema: no `$ref`, `oneOf`, `items` or nested object rules beyond `properties`.
+- `silver.orders` in the pipeline now uses `dlt.create_auto_cdc_flow`. The local merge models it; it does not test it.
+- `silver.orders_late` uses a window with no partition, which runs on one task.
+- `gold.dim_customer` needs pandas on the cluster (`applyInPandas`). Databricks runtimes include it.
+- The demo keeps the silver target and the watermarks in memory. A real run keeps them in the table and the checkpoint.
 
 ## License
 

@@ -1,0 +1,8 @@
+{"customer_id": "CUST-ACME-DIST", "name": "Acme Distribution", "region": "NORTH", "tier": "GOLD", "snapshot_date": "2026-01-01"}
+{"customer_id": "CUST-DEMO-NORTH", "name": "Demo North Supply", "region": "NORTH", "tier": "SILVER", "snapshot_date": "2026-01-01"}
+{"customer_id": "CUST-DEMO-SOUTH", "name": "Demo South Supply", "region": "SOUTH", "tier": "SILVER", "snapshot_date": "2026-01-01"}
+{"customer_id": "CUST-DEMO-EAST", "name": "Demo East Supply", "region": "EAST", "tier": "BRONZE", "snapshot_date": "2026-01-01"}
+{"customer_id": "CUST-DEMO-WEST", "name": "Demo West Supply", "region": "WEST", "tier": "GOLD", "snapshot_date": "2026-01-01"}
+{"customer_id": "CUST-FAKE-CLINIC", "name": "Fake Clinic Group", "region": "EAST", "tier": "BRONZE", "snapshot_date": "2026-01-01"}
+{"customer_id": "CUST-SAMPLE-LAB", "name": "Sample Lab Co", "region": "SOUTH", "tier": "SILVER", "snapshot_date": "2026-01-01"}
+{"customer_id": "CUST-TEST-SUPPLY", "name": "Test Supply Inc", "region": "WEST", "tier": "BRONZE", "snapshot_date": "2026-01-01"}

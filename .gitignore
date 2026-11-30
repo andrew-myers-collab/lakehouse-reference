@@ -2,6 +2,9 @@
 __pycache__/
 *.py[cod]
 .venv/
+
+# Demo reports (py -3 demo.py writes them)
+out/
 venv/
 
 # Terraform

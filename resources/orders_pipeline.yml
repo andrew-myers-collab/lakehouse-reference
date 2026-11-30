@@ -15,6 +15,8 @@ resources:
       configuration:
         orders.src_path: ${workspace.file_path}/src
         orders.landing_path: ${var.landing_path}
+        orders.customers_path: ${var.customers_path}
+        orders.contract_path: ${workspace.file_path}/contracts/orders.schema.json
 
   jobs:
     orders_refresh:

@@ -1,9 +1,16 @@
 """Run the bronze -> silver -> gold flow locally on synthetic data. No Spark needed.
 
 Usage: py -3 demo.py [--rows 500] [--seed 7]
+
+Part 1 is the original single-batch run. Part 2 adds the data contract,
+quality expectations, an incremental merge over two batches and two
+replays, a type 2 customer dimension, the lineage diagram and a run
+summary. Part 2 writes its reports to the out/ folder.
 """
 
 import argparse
+import json
+import os
 import sys
 from collections import Counter
 from pathlib import Path
@@ -11,18 +18,139 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT / "src"))
 
-from lakehouse import generate_orders, transforms  # noqa: E402
+from lakehouse import (  # noqa: E402
+    contract, generate_orders, incremental, lineage, quality, run_summary, scd2, transforms,
+)
+
+BATCH1_TS = "2026-01-15T00:00:00Z"
+BATCH2_TS = "2026-01-20T00:00:00Z"
+
+
+def run_batch(name, bronze, schema, target, watermark):
+    """Run one incremental batch over the whole bronze table. Return the new state."""
+    checked = contract.check_batch([contract.payload(r) for r in bronze], schema,
+                                   max_violation_rate=0.10)
+    new_rows, new_wm = incremental.select_new(bronze, watermark)
+    good, rejects = [], []
+    for row in new_rows:
+        reason = transforms.reject_reason(row)
+        if reason:
+            rejects.append({"record": row, "reason": reason})
+        else:
+            good.append(transforms.clean_order(row))
+    kept, quarantine, q_report = quality.apply_expectations(good)
+    merged, stats = incremental.merge(target, kept)
+    daily = transforms.daily_revenue(merged)
+    customers = transforms.customer_summary(merged)
+    counts = run_summary.layer_counts(
+        batch=name, bronze=bronze, contract=checked, new_rows=new_rows, rejects=rejects,
+        quality=q_report, merge_stats=stats, target_before=target, target_after=merged,
+        daily=daily, customers=customers)
+    return {"target": merged, "watermark": new_wm, "counts": counts, "contract": checked,
+            "quality": q_report, "quarantine": quarantine, "merge": stats}
+
+
+def part_two(raw, args, out_dir):
+    schema = contract.load()
+    print("\n=== Part 2: contract, quality, incremental merge, SCD2, lineage ===")
+
+    batch2_raw = generate_orders.generate_late_batch(raw, seed=args.seed + 4)
+    generate_orders.write_jsonl(batch2_raw, ROOT / "sample_data" / "orders_batch2.jsonl")
+    bronze1 = [transforms.to_bronze(r, "orders.jsonl", BATCH1_TS) for r in raw]
+    bronze2 = bronze1 + [transforms.to_bronze(r, "orders_batch2.jsonl", BATCH2_TS)
+                         for r in batch2_raw]
+
+    runs = []
+    state = {"target": [], "watermark": None}
+    plan = [
+        ("batch1", bronze1, "watermark"),
+        ("batch2", bronze2, "watermark"),
+        ("replay batch2", bronze2, "watermark"),   # same watermark: nothing is new
+        ("full replay", bronze2, None),            # watermark reset: merge must not regress
+    ]
+    for name, bronze, mode in plan:
+        wm = state["watermark"] if mode == "watermark" else None
+        run = run_batch(name, bronze, schema, state["target"], wm)
+        runs.append(run)
+        state = {"target": run["target"], "watermark": run["watermark"]}
+
+    b1, b2 = runs[0], runs[1]
+    c = b2["contract"]
+    print(f"\ncontract {c['contract']} on bronze after batch2: {c['checked']} checked, "
+          f"{c['invalid']} invalid ({c['violation_rate']:.1%}), "
+          f"breached at {c['max_violation_rate']:.0%}: {'yes' if c['breached'] else 'no'}")
+    for rule, n in c["by_rule"].items():
+        print(f"  {n:>4}  {rule}")
+
+    print("\nquality expectations, batch2 (batch1 had "
+          f"{b1['quality']['quarantined_rows']} quarantined)")
+    for line in quality.format_report(b2["quality"]):
+        print(line)
+    for q in b2["quarantine"]:
+        print(f"  quarantine  {q['row']['order_id']}  {', '.join(q['failed'])}")
+
+    print("\nincremental merge (late = order_ts more than "
+          f"{incremental.LATENESS.days} days behind the newest order_ts in silver)")
+    for run in runs:
+        m = run["merge"]
+        print(f"  {run['counts']['batch']:<14} ingest watermark {run['watermark']}  "
+              f"new {run['counts']['new_rows']:>3}  ins {m['inserted']:>3}  upd {m['updated']:>3}  "
+              f"stale {m['stale_skipped']:>3}  late {m['late_rows']:>2}")
+    m = b2["merge"]
+    print(f"  batch2 event watermark {m['event_watermark']}, "
+          f"reopened gold days: {', '.join(m['reopened_dates']) or '-'}")
+
+    snap1, snap2 = generate_orders.customer_snapshots()
+    for snap in (snap1, snap2):
+        generate_orders.write_jsonl(
+            snap, ROOT / "sample_data" / f"customers_{snap[0]['snapshot_date']}.jsonl")
+    dim, s1 = scd2.apply_snapshot([], snap1, "2026-01-01")
+    dim, s2 = scd2.apply_snapshot(dim, snap2, "2026-01-20")
+    dim_again, s3 = scd2.apply_snapshot(dim, snap2, "2026-01-20")
+    assert dim_again == dim, "SCD2 replay changed the dimension"
+    print(f"\ngold.dim_customer (type 2): {len(dim)} rows, "
+          f"{sum(r['is_current'] for r in dim)} current")
+    print(f"  2026-01-01  inserted {s1['inserted']}")
+    print(f"  2026-01-20  inserted {s2['inserted']}, changed {s2['changed']}, "
+          f"unchanged {s2['unchanged']}")
+    print(f"  replay      inserted {s3['inserted']}, changed {s3['changed']}")
+    for r in dim:
+        if r["customer_id"] == "CUST-DEMO-EAST":
+            print(f"  sk {r['customer_sk']:>2}  {r['customer_id']}  {r['region']:<6}"
+                  f"{r['valid_from']} .. {r['valid_to'] or 'open'}")
+
+    summary = run_summary.build([r["counts"] for r in runs])
+    print("\nrun summary (row counts per layer)")
+    for line in run_summary.format_summary(summary):
+        print(line)
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    (out_dir / "run_summary.json").write_text(run_summary.to_json(summary), encoding="utf-8")
+    (out_dir / "quality_report.json").write_text(
+        json.dumps({r["counts"]["batch"]: r["quality"] for r in runs}, indent=2), encoding="utf-8")
+    generate_orders.write_jsonl(
+        [{"failed": q["failed"], **{k: str(v) for k, v in q["row"].items()}}
+         for r in runs for q in r["quarantine"]],
+        out_dir / "quarantine.jsonl")
+    (out_dir / "dim_customer.json").write_text(json.dumps(dim, indent=2), encoding="utf-8")
+    (out_dir / "lineage.mmd").write_text(lineage.to_mermaid(), encoding="utf-8")
+    print(f"\nreports written to {out_dir.name}{os.sep}"
+          ": run_summary.json, quality_report.json, quarantine.jsonl, "
+          "dim_customer.json, lineage.mmd")
+    assert summary["ok"], "row counts do not reconcile"
+    return summary
 
 
 def main(argv=None):
     p = argparse.ArgumentParser(description="Local lakehouse demo")
     p.add_argument("--rows", type=int, default=500)
     p.add_argument("--seed", type=int, default=7)
+    p.add_argument("--out", default=str(ROOT / "out"), help="folder for part 2 reports")
     args = p.parse_args(argv)
 
     raw = generate_orders.generate(args.rows, args.seed)
     out = generate_orders.write_jsonl(raw, ROOT / "sample_data" / "orders.jsonl")
-    bronze = [transforms.to_bronze(r, out.name, "2026-01-15T00:00:00Z") for r in raw]
+    bronze = [transforms.to_bronze(r, out.name, BATCH1_TS) for r in raw]
     silver, rejects = transforms.to_silver(bronze)
     daily = transforms.daily_revenue(silver)
     customers = transforms.customer_summary(silver)
@@ -49,6 +177,8 @@ def main(argv=None):
     for c in customers[:3]:
         print(f"  {c['customer_id']:<22}{c['orders']:>5} orders {c['revenue']:>12,.2f}")
     assert total == sum(c["revenue"] for c in customers), "gold tables disagree"
+
+    return part_two(raw, args, Path(args.out))
 
 
 if __name__ == "__main__":

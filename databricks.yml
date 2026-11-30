@@ -1,0 +1,30 @@
+# Databricks Asset Bundle for the orders lakehouse.
+# NOT VALIDATED: no `databricks bundle validate` or deploy has run against a live workspace.
+# Replace every placeholder before use. No real IDs live in this file.
+bundle:
+  name: orders_lakehouse
+
+include:
+  - resources/*.yml
+
+variables:
+  catalog:
+    description: Unity Catalog catalog that Terraform creates.
+    default: demo_lakehouse
+  landing_path:
+    description: Volume path where raw order JSON files land.
+    default: /Volumes/demo_lakehouse/bronze/landing/orders
+
+targets:
+  dev:
+    mode: development
+    default: true
+    workspace:
+      host: https://adb-0000000000000000.0.azuredatabricks.net  # placeholder
+  prod:
+    mode: production
+    workspace:
+      host: https://adb-0000000000000000.0.azuredatabricks.net  # placeholder
+      root_path: /Workspace/Shared/.bundle/${bundle.name}/${bundle.target}
+    variables:
+      catalog: demo_lakehouse

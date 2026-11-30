@@ -1,0 +1,29 @@
+# Serverless Lakeflow Declarative Pipeline: bronze -> silver -> gold.
+# NOT VALIDATED against a live workspace.
+resources:
+  pipelines:
+    orders_pipeline:
+      name: orders-lakehouse-${bundle.target}
+      catalog: ${var.catalog}
+      schema: bronze            # default schema; tables use schema.table names
+      serverless: true
+      channel: CURRENT
+      photon: true
+      libraries:
+        - file:
+            path: ../src/pipelines/orders_pipeline.py
+      configuration:
+        orders.src_path: ${workspace.file_path}/src
+        orders.landing_path: ${var.landing_path}
+
+  jobs:
+    orders_refresh:
+      name: orders-lakehouse-refresh-${bundle.target}
+      schedule:
+        quartz_cron_expression: "0 0 6 * * ?"
+        timezone_id: UTC
+        pause_status: PAUSED   # turn on after a manual run looks right
+      tasks:
+        - task_key: refresh_pipeline
+          pipeline_task:
+            pipeline_id: ${resources.pipelines.orders_pipeline.id}

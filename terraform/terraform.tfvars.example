@@ -1,0 +1,15 @@
+# Copy to terraform.tfvars and fill in. All values below are placeholders.
+subscription_id = "00000000-0000-0000-0000-000000000000"
+location        = "eastus2"
+prefix          = "demolake"
+catalog_name    = "demo_lakehouse"
+
+engineer_group = "demo-data-engineers"
+analyst_group  = "demo-data-analysts"
+
+storage_default_action = "Deny"
+allowed_ip_ranges      = ["203.0.113.0/24"] # TEST-NET-3 documentation range
+allowed_subnet_ids     = []
+
+create_ncc            = false
+databricks_account_id = "00000000-0000-0000-0000-000000000000"

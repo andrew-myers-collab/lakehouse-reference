@@ -24,7 +24,7 @@ Needs Python 3.10 or later. No packages to install.
 
 ```
 py -3 demo.py                                  # generate data, run both parts, write out/
-py -3 -m unittest discover -s tests -v         # 71 tests
+py -3 -m unittest discover -s tests -v         # 95 tests
 ```
 
 On macOS or Linux, use `python3` in place of `py -3`.
@@ -74,6 +74,7 @@ quality expectations, batch2 (batch1 had 0 quarantined)
   quantity_within_limit   drop         1     97.73%
   quantity_typical        warn         2     95.45%
   input 44, kept 42, quarantined 2
+  SQL form run in sqlite on 44 batch2 rows: agrees with the Python form
 
 incremental merge (late = order_ts more than 3 days behind the newest order_ts in silver)
   batch1         ingest watermark 2026-01-15T00:00:00Z  new 514  ins 485  upd   0  stale   0  late  0
@@ -113,13 +114,14 @@ run summary (row counts per layer)
 | `terraform/` | Resource group, ADLS Gen2, access connector, workspace, Unity Catalog objects, grants, optional NCC |
 | `docs/architecture.md` | Mermaid diagram, table list and grant matrix |
 | `docs/serverless-firewalled-storage.md` | Why serverless gets a 403 on firewalled storage, and the NCC fix |
-| `tests/` | `unittest` tests for the transforms and the generator |
+| `tests/` | `unittest` tests for every module and the pipeline file |
 | `demo.py` | One-command local run with row reconciliation; part 2 writes reports to `out/` |
 
 ## Features
 
-All six run in `py -3 demo.py` (part 2) and are called from
-`src/pipelines/orders_pipeline.py`. Only the pure Python is tested.
+All features use the pure Python rules in `src/lakehouse` and run in `py -3 demo.py` (part 2)
+where the demo applies. The pipeline in `src/pipelines/orders_pipeline.py` calls the same
+rules. Only the pure Python is tested; Spark changes are marked "not tested".
 
 ### Data contract
 
@@ -184,6 +186,47 @@ Regenerate it with `cd src && py -3 -m lakehouse.lineage --out ../docs/lineage.m
 `gold daily revenue = silver revenue`. The demo prints one line per pass,
 stops if any check fails, and writes `out/run_summary.json`.
 
+### Deterministic dedupe tie-break
+
+`transforms.dedupe_latest(rows, key, order_by, tie_break=("source_file",))`
+sorts by `order_by`, then by the tie-break fields, and the last row wins. A
+missing field counts as empty. With no ties the result is the same as
+before. `to_silver` passes the bronze `_source_file` for the tie-break and
+removes it from the silver row. In the pipeline, the auto CDC flow in
+`silver.orders` sequences by the struct `(ingested_at, source_file)` and
+drops `source_file` from the target. The Spark change is not tested; the
+Python function is.
+
+### More contract keywords
+
+`contract.load` now accepts `$defs`, local `$ref` (only `#/$defs/name`),
+`items`, `minItems`, `maxItems`, nested `properties` and `required`, and
+`oneOf` (exactly one branch must match). Error paths look like
+`$.a.b[2].n`. A `$ref` cycle, an unknown `$ref`, or a schema nested deeper
+than 16 levels raises `ContractError` at load. Unknown keywords still raise.
+`orders.schema.json` gives the same demo counts as before.
+
+### SQL form of each expectation, run in sqlite
+
+`quality.sql_failures(rows, action)` runs `quality.sql_rules(action)` in an
+in-memory `sqlite3` database and returns the failed rule names per row. Tests
+compare it with the Python predicates for every demo row (batch 1 and batch
+2) and for boundary values. A small dictionary, `SQLITE_FUNCTIONS`, maps
+Spark function names to sqlite names; a rule that calls an unlisted function
+raises. Money is stored as integer cents. A NULL result counts as a pass, as
+in the Python form; Spark counts it as a failure, but the pipeline never has
+a NULL `ingested_at`. sqlite is not Spark, so this checks the logic of each
+rule, not Spark SQL syntax.
+
+### Gold aggregation spec
+
+`transforms.gold_spec()` returns the group keys and aggregates of
+`gold.daily_revenue` and `gold.customer_summary` as data. The pipeline builds
+its `groupBy(...).agg(...)` from it. Tests evaluate the same spec in plain
+Python and compare the result with `daily_revenue` and `customer_summary`,
+and parse the pipeline file to check that it reads the spec. The Spark
+execution is not tested.
+
 ## Deploy outline (not tested)
 
 1. `cd terraform`, copy `terraform.tfvars.example` to `terraform.tfvars`, fill in real values.
@@ -216,12 +259,12 @@ stops if any check fails, and writes `out/run_summary.json`.
 - The design assumes the workspace is auto-assigned to a regional Unity Catalog metastore.
 - No VNet injection, private link for the workspace front end, or customer-managed keys.
 - The NCC private endpoint connections need manual approval on the storage account.
-- In Spark, ties on `_ingested_at` during dedupe are not ordered. The local function keeps the last row.
-- The Spark gold code is not tested. Only the pure Python rules are.
-- The SQL and Python forms of each expectation are kept in step by hand. No test runs the SQL.
-- The contract validator supports a subset of JSON Schema: no `$ref`, `oneOf`, `items` or nested object rules beyond `properties`.
+- Ties on `ingested_at` in the pipeline are broken by `source_file` in the auto CDC sequence. This is not tested in Spark. Rows with the same ingest time and the same file still tie.
+- The Spark gold code runs from the tested spec, but the Spark execution itself is not tested.
+- The SQL form of each expectation runs in sqlite, not Spark. It checks rule logic, not Spark SQL syntax.
+- The contract validator supports a subset of JSON Schema: local `$ref` to `$defs` only, no `anyOf`, `allOf`, `not`, `patternProperties` or tuple `items`.
 - `silver.orders` in the pipeline now uses `dlt.create_auto_cdc_flow`. The local merge models it; it does not test it.
-- `silver.orders_late` uses a window with no partition, which runs on one task.
+- `silver.orders_late` uses a window with no partition, which runs on one task. Partitioning it by order date would change the result: a row would then see only the newest `order_ts` of its own day, so no row would ever be late. A correct fix needs a different design.
 - `gold.dim_customer` needs pandas on the cluster (`applyInPandas`). Databricks runtimes include it.
 - The demo keeps the silver target and the watermarks in memory. A real run keeps them in the table and the checkpoint.
 

@@ -105,15 +105,20 @@ def clean_order(record):
     }
 
 
-def dedupe_latest(rows, key="order_id", order_by="ingested_at"):
-    """Keep one row per key: the row with the highest order_by value.
+def dedupe_latest(rows, key="order_id", order_by="ingested_at", tie_break=("source_file",)):
+    """Keep one row per key: the row that sorts last by order_by, then tie_break.
 
-    On a tie, the row that comes last in the input wins.
+    A missing or None field counts as an empty string. With no ties the
+    result is the same as before. If every sort field is equal, the row
+    that comes last in the input wins.
     """
+    def rank(row):
+        return tuple(row.get(f) or "" for f in (order_by, *tie_break))
+
     latest = {}
     for row in rows:
         k = row[key]
-        if k not in latest or (row[order_by] or "") >= (latest[k][order_by] or ""):
+        if k not in latest or rank(row) >= rank(latest[k]):
             latest[k] = row
     return [latest[k] for k in sorted(latest)]
 
@@ -126,8 +131,37 @@ def to_silver(bronze_rows):
         if reason:
             rejects.append({"record": row, "reason": reason})
         else:
-            good.append(clean_order(row))
-    return dedupe_latest(good), rejects
+            clean = clean_order(row)
+            # The source file breaks ties in dedupe. It is not a silver field.
+            clean["source_file"] = row.get("_source_file")
+            good.append(clean)
+    silver = dedupe_latest(good)
+    for row in silver:
+        del row["source_file"]
+    return silver, rejects
+
+
+# Gold aggregations as data. The pipeline builds its groupBy from this, and
+# a test computes the same spec in plain Python. Each aggregate is
+# (alias, function, column); a column of None means "all rows".
+GOLD_SPEC = {
+    "daily_revenue": {
+        "group_by": ("order_date",),
+        "aggregates": (("orders", "count", None), ("units", "sum", "quantity"),
+                       ("revenue", "sum", "amount")),
+    },
+    "customer_summary": {
+        "group_by": ("customer_id",),
+        "aggregates": (("orders", "count", None), ("revenue", "sum", "amount"),
+                       ("last_order_ts", "max", "order_ts")),
+    },
+}
+
+
+def gold_spec():
+    """Return the gold group keys and aggregates as data."""
+    return {name: {"group_by": tuple(s["group_by"]), "aggregates": tuple(s["aggregates"])}
+            for name, s in GOLD_SPEC.items()}
 
 
 def daily_revenue(silver_rows):

@@ -6,7 +6,11 @@ the subset fails at load time, so a contract can never pass by accident.
 
 Supported keywords: type, required, properties, additionalProperties
 (true or false), enum, const, pattern, minLength, maxLength, minimum,
-maximum, exclusiveMinimum, exclusiveMaximum, format ("date-time", "date").
+maximum, exclusiveMinimum, exclusiveMaximum, format ("date-time", "date"),
+items, minItems, maxItems, oneOf, $defs and $ref. A $ref must look like
+"#/$defs/name". A cycle of $ref values, an unknown $ref, or a schema
+nested deeper than MAX_DEPTH fails at load time. Error paths look like
+$.a.b[2].
 """
 
 import json
@@ -19,7 +23,9 @@ SUPPORTED = {
     "$schema", "$id", "title", "description", "type", "required", "properties",
     "additionalProperties", "enum", "const", "pattern", "minLength", "maxLength",
     "minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "format",
+    "$defs", "$ref", "items", "minItems", "maxItems", "oneOf",
 }
+MAX_DEPTH = 16
 FORMATS = {"date-time", "date"}
 DEFAULT_PATH = Path(__file__).resolve().parents[2] / "contracts" / "orders.schema.json"
 
@@ -28,7 +34,21 @@ class ContractError(ValueError):
     """The schema file itself is not usable."""
 
 
-def _check_schema(schema, where="$"):
+def _resolve(ref, root, where):
+    prefix = "#/$defs/"
+    name = ref[len(prefix):] if isinstance(ref, str) and ref.startswith(prefix) else None
+    defs = root.get("$defs", {})
+    if not name or "/" in name or name not in defs:
+        raise ContractError(f"{where}: cannot resolve $ref {ref!r}")
+    return name, defs[name]
+
+
+def _check_schema(schema, root=None, where="$", depth=0, stack=()):
+    root = schema if root is None else root
+    if not isinstance(schema, dict):
+        raise ContractError(f"{where}: a schema must be an object")
+    if depth > MAX_DEPTH:
+        raise ContractError(f"{where}: schema nested deeper than {MAX_DEPTH}")
     unknown = set(schema) - SUPPORTED
     if unknown:
         raise ContractError(f"{where}: unsupported keyword(s) {sorted(unknown)}")
@@ -36,8 +56,23 @@ def _check_schema(schema, where="$"):
         raise ContractError(f"{where}: unsupported format {schema['format']!r}")
     if not isinstance(schema.get("additionalProperties", True), bool):
         raise ContractError(f"{where}: additionalProperties must be true or false")
+    if "$ref" in schema:
+        name, target = _resolve(schema["$ref"], root, where)
+        if name in stack:
+            raise ContractError(f"{where}: $ref cycle through {name!r}")
+        _check_schema(target, root, f"{where}->{name}", depth + 1, stack + (name,))
+    if where == "$":
+        for name, sub in schema.get("$defs", {}).items():
+            _check_schema(sub, root, f"$defs.{name}", depth + 1, stack + (name,))
     for name, sub in schema.get("properties", {}).items():
-        _check_schema(sub, f"{where}.{name}")
+        _check_schema(sub, root, f"{where}.{name}", depth + 1, stack)
+    if "items" in schema:
+        _check_schema(schema["items"], root, f"{where}[]", depth + 1, stack)
+    if "oneOf" in schema:
+        if not isinstance(schema["oneOf"], list) or not schema["oneOf"]:
+            raise ContractError(f"{where}: oneOf must be a non-empty list")
+        for i, sub in enumerate(schema["oneOf"]):
+            _check_schema(sub, root, f"{where}.oneOf[{i}]", depth + 1, stack)
 
 
 def load(path=DEFAULT_PATH):
@@ -77,14 +112,19 @@ def _format_ok(value, fmt):
         return False
 
 
-def validate(record, schema, path="$"):
+def validate(record, schema, path="$", root=None):
     """Return a list of (path, rule, message) for each violation. Empty means valid."""
+    root = schema if root is None else root
     errors = []
+    if "$ref" in schema:
+        _, target = _resolve(schema["$ref"], root, path)
+        errors.extend(validate(record, target, path, root))
     types = schema.get("type")
     if types is not None:
         types = [types] if isinstance(types, str) else types
         if not any(_type_ok(record, t) for t in types):
-            return [(path, "type", f"expected {'/'.join(types)}, got {type(record).__name__}")]
+            return errors + [(path, "type",
+                              f"expected {'/'.join(types)}, got {type(record).__name__}")]
     if "const" in schema and record != schema["const"]:
         errors.append((path, "const", f"must be {schema['const']!r}"))
     if "enum" in schema and record not in schema["enum"]:
@@ -111,9 +151,21 @@ def validate(record, schema, path="$"):
                 errors.append((f"{path}.{name}", "required", "missing"))
         for name, value in record.items():
             if name in props:
-                errors.extend(validate(value, props[name], f"{path}.{name}"))
+                errors.extend(validate(value, props[name], f"{path}.{name}", root))
             elif schema.get("additionalProperties", True) is False:
                 errors.append((f"{path}.{name}", "additionalProperties", "field not in contract"))
+    if isinstance(record, list):
+        if len(record) < schema.get("minItems", 0):
+            errors.append((path, "minItems", f"fewer than {schema['minItems']} items"))
+        if "maxItems" in schema and len(record) > schema["maxItems"]:
+            errors.append((path, "maxItems", f"more than {schema['maxItems']} items"))
+        if "items" in schema:
+            for i, item in enumerate(record):
+                errors.extend(validate(item, schema["items"], f"{path}[{i}]", root))
+    if "oneOf" in schema:
+        matches = sum(not validate(record, sub, path, root) for sub in schema["oneOf"])
+        if matches != 1:
+            errors.append((path, "oneOf", f"matched {matches} of {len(schema['oneOf'])}, need exactly 1"))
     return errors
 
 

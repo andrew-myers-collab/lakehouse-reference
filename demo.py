@@ -88,6 +88,15 @@ def part_two(raw, args, out_dir):
         print(line)
     for q in b2["quarantine"]:
         print(f"  quarantine  {q['row']['order_id']}  {', '.join(q['failed'])}")
+    # Run the SQL form of every expectation in sqlite and compare with the Python form.
+    check_rows = [transforms.clean_order(r) for r in bronze2
+                  if r["_source_file"] == "orders_batch2.jsonl"
+                  and transforms.reject_reason(r) is None]
+    for act in quality.ACTIONS:
+        names = set(quality.sql_rules(act))
+        py = [[n for n in quality.failed_expectations(r) if n in names] for r in check_rows]
+        assert quality.sql_failures(check_rows, act) == py, f"SQL and Python differ for {act}"
+    print(f"  SQL form run in sqlite on {len(check_rows)} batch2 rows: agrees with the Python form")
 
     print("\nincremental merge (late = order_ts more than "
           f"{incremental.LATENESS.days} days behind the newest order_ts in silver)")

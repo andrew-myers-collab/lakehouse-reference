@@ -11,8 +11,9 @@
 #   incremental  merge keys, sequence column and the late-arrival rule
 #   scd2         type 2 customer history
 #   lineage      dataset names, comments and the lineage diagram
-# The gold aggregations repeat the rules of transforms.daily_revenue and
-# transforms.customer_summary in Spark.
+# The gold aggregations are built from transforms.gold_spec(), the same data
+# that the local tests use to check transforms.daily_revenue and
+# transforms.customer_summary. The Spark execution itself is not tested.
 #
 # Table names use schema.table form, so one pipeline writes to the bronze,
 # silver and gold schemas of the pipeline catalog. This needs the default
@@ -34,6 +35,7 @@ from lakehouse.lineage import table_args  # noqa: E402
 from lakehouse.transforms import (  # noqa: E402
     NON_REVENUE_STATUSES,
     clean_order,
+    gold_spec,
     reject_reason,
 )
 
@@ -90,8 +92,12 @@ def late_udf(order_ts, watermark):
     return incremental.is_late(order_ts, watermark)
 
 
-def _cleaned(df):
-    return df.withColumn("o", clean_udf(F.struct(*df.columns))).where("o IS NOT NULL").select("o.*")
+def _cleaned(df, with_source=False):
+    out = df.withColumn("o", clean_udf(F.struct(*df.columns))).where("o IS NOT NULL")
+    if with_source:
+        # Keep the source file so the CDC flow can break ties on ingested_at.
+        return out.select("o.*", F.col("_source_file").alias("source_file"))
+    return out.select("o.*")
 
 
 @dlt.table(**table_args("bronze.orders"))
@@ -136,18 +142,20 @@ def bronze_orders_contract_violations():
 @dlt.expect_all_or_drop(quality.sql_rules("drop"))
 @dlt.expect_all_or_fail(quality.sql_rules("fail"))
 def orders_clean():
-    return _cleaned(dlt.read_stream("bronze.orders"))
+    return _cleaned(dlt.read_stream("bronze.orders"), with_source=True)
 
 
 # Incremental, idempotent merge: the same rule as incremental.merge. The
 # checkpoint is the ingest watermark; sequence_by makes replays and
-# out-of-order rows unable to move a row back.
+# out-of-order rows unable to move a row back. Ties on ingested_at go to the
+# larger source_file, as in transforms.dedupe_latest. NOT TESTED in Spark.
 dlt.create_streaming_table(**table_args("silver.orders"))
 dlt.create_auto_cdc_flow(
     target="silver.orders",
     source="orders_clean",
     keys=list(incremental.KEYS),
-    sequence_by=F.col(incremental.SEQUENCE_BY),
+    sequence_by=F.struct(F.col(incremental.SEQUENCE_BY), F.col("source_file")),
+    except_column_list=["source_file"],
     stored_as_scd_type=1,
 )
 
@@ -178,30 +186,21 @@ def _revenue_rows():
     return dlt.read("silver.orders").where(~F.col("status").isin(*NON_REVENUE_STATUSES))
 
 
+def _gold(rows, name):
+    spec = gold_spec()[name]
+    aggs = [getattr(F, fn)("*" if col is None else col).alias(alias)
+            for alias, fn, col in spec["aggregates"]]
+    return rows.groupBy(*spec["group_by"]).agg(*aggs)
+
+
 @dlt.table(**table_args("gold.daily_revenue"))
 def gold_daily_revenue():
-    return (
-        _revenue_rows()
-        .groupBy("order_date")
-        .agg(
-            F.count("*").alias("orders"),
-            F.sum("quantity").alias("units"),
-            F.sum("amount").alias("revenue"),
-        )
-    )
+    return _gold(_revenue_rows(), "daily_revenue")
 
 
 @dlt.table(**table_args("gold.customer_summary"))
 def gold_customer_summary():
-    return (
-        _revenue_rows()
-        .groupBy("customer_id")
-        .agg(
-            F.count("*").alias("orders"),
-            F.sum("amount").alias("revenue"),
-            F.max("order_ts").alias("last_order_ts"),
-        )
-    )
+    return _gold(_revenue_rows(), "customer_summary")
 
 
 @dlt.table(**table_args("bronze.customer_snapshots"))

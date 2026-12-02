@@ -19,7 +19,8 @@ ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT / "src"))
 
 from lakehouse import (  # noqa: E402
-    contract, generate_orders, incremental, lineage, quality, run_summary, scd2, transforms,
+    contract, freshness, generate_orders, incremental, lineage, quality, run_summary, scd2,
+    schema_drift, transforms,
 )
 
 BATCH1_TS = "2026-01-15T00:00:00Z"
@@ -147,6 +148,26 @@ def part_two(raw, args, out_dir):
           ": run_summary.json, quality_report.json, quarantine.jsonl, "
           "dim_customer.json, lineage.mmd")
     assert summary["ok"], "row counts do not reconcile"
+
+    # Reopened gold days per run, from the merge stats.
+    reopened = {r["counts"]["batch"]: incremental.reopened_days(r["merge"]) for r in runs}
+    (out_dir / "reopened_days.json").write_text(json.dumps(reopened, indent=2), encoding="utf-8")
+    print(f"reopened days written to {out_dir.name}{os.sep}reopened_days.json: "
+          + ", ".join(f"{k} {len(v)}" for k, v in reopened.items()))
+
+    # Freshness of bronze and silver after batch2, at two points in time.
+    for now in ("2026-01-21T12:00:00Z", "2026-01-25T00:00:00Z"):
+        fb = freshness.check(bronze2, now, 48)
+        fs = freshness.check(b2["target"], now, 48, field="ingested_at")
+        print(f"freshness at {now} (limit 48 h): bronze {fb['lag_hours']} h "
+              f"{'ok' if fb['ok'] else 'STALE'}, silver {fs['lag_hours']} h "
+              f"{'ok' if fs['ok'] else 'STALE'}")
+
+    # Schema drift between the two raw order files.
+    drift = schema_drift.compare(
+        schema_drift.infer_types(raw), schema_drift.infer_types(batch2_raw))
+    print("schema drift, orders.jsonl -> orders_batch2.jsonl: "
+          + "; ".join(schema_drift.format_report(drift)))
     return summary
 
 

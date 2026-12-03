@@ -64,6 +64,32 @@ def job_paused(job_yml):
     return bool(re.search(r"^\s*pause_status:\s*PAUSED\b", job_yml, re.M))
 
 
+def variable_block(variables_tf, name):
+    m = re.search(r'variable\s+"%s"\s*{(.*?)\n}\n' % name, variables_tf, re.S)
+    return m.group(1) if m else ""
+
+
+def region_validation(variables_tf):
+    """Return the regions in the location validation list, or an empty set."""
+    m = re.search(r"validation\s*{.*?contains\(\s*\[(.*?)\]", variable_block(variables_tf, "location"), re.S)
+    return set(re.findall(r'"(\w+)"', m.group(1))) if m else set()
+
+
+def storage_name_rule(variables_tf):
+    """Return the regex string from the storage_account_name validation, or None."""
+    m = re.search(r'can\(regex\("([^"]+)"', variable_block(variables_tf, "storage_account_name"))
+    return m.group(1) if m else None
+
+
+def grant_targets(tf_text):
+    """Return the grant block names that databricks_grants defines."""
+    return set(re.findall(r'resource\s+"databricks_grants"\s+"(\w+)"', tf_text))
+
+
+def output_names(outputs_tf):
+    return set(re.findall(r'output\s+"(\w+)"', outputs_tf))
+
+
 class InfraStaticTests(unittest.TestCase):
     def test_storage_default_action_is_deny(self):
         v, m = read("terraform/variables.tf"), read("terraform/main.tf")
@@ -100,6 +126,36 @@ class InfraStaticTests(unittest.TestCase):
         self.assertGreaterEqual(len(files), 9)
         for f in files:
             self.assertEqual(find_secrets(f.read_text(encoding="utf-8")), [], f.name)
+
+    def test_location_has_a_region_list_validation(self):
+        v = read("terraform/variables.tf")
+        regions = region_validation(v)
+        self.assertIn(re.search(r'variable\s+"location".*?default\s*=\s*"(\w+)"', v, re.S).group(1), regions)
+        self.assertGreaterEqual(len(regions), 5)
+        self.assertEqual(region_validation(v.replace("validation", "check")), set())
+
+    def test_storage_name_validation_accepts_3_to_24_lowercase(self):
+        v = read("terraform/variables.tf")
+        rule = storage_name_rule(v)
+        self.assertEqual(rule, "^[a-z0-9]{3,24}$")
+        for ok in ("abc", "a" * 24, "demolake01"):
+            self.assertTrue(re.search(rule, ok), ok)
+        for bad in ("ab", "a" * 25, "Demo", "demo-lake"):
+            self.assertFalse(re.search(rule, bad), bad)
+        # The default name (st + prefix + lake, prefix up to 12) must satisfy the same rule.
+        self.assertTrue(re.search(rule, "st" + "p" * 12 + "lake"))
+        self.assertRegex(read("terraform/main.tf"), r"var\.storage_account_name\s*!=")
+
+    def test_each_grant_block_has_an_output(self):
+        grants = grant_targets(read("terraform/unity_catalog.tf"))
+        outs = output_names(read("terraform/outputs.tf"))
+        self.assertEqual(grants, {"external_location", "catalog", "engineer_schemas", "gold", "landing"})
+        expected = {"grant_target_external_location", "grant_target_catalog",
+                    "grant_target_schemas", "grant_target_landing_volume"}
+        self.assertLessEqual(expected, outs)
+        self.assertNotIn("grant_target_catalog", output_names(read("terraform/outputs.tf").replace(
+            'output "grant_target_catalog"', 'output "other"')))
+
 
     def test_secret_scanner_catches_planted_values(self):
         samples = {

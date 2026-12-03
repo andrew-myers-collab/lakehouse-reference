@@ -22,7 +22,7 @@ resource "azurerm_databricks_access_connector" "this" {
 }
 
 resource "azurerm_storage_account" "lake" {
-  name                            = "st${var.prefix}lake"
+  name                            = var.storage_account_name != "" ? var.storage_account_name : "st${var.prefix}lake"
   resource_group_name             = azurerm_resource_group.this.name
   location                        = azurerm_resource_group.this.location
   account_tier                    = "Standard"

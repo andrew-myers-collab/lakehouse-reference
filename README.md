@@ -24,7 +24,7 @@ Needs Python 3.10 or later. No packages to install.
 
 ```
 py -3 demo.py                                  # generate data, run both parts, write out/
-py -3 -m unittest discover -s tests -v         # 116 tests
+py -3 -m unittest discover -s tests -v         # 138 tests
 ```
 
 On macOS or Linux, use `python3` in place of `py -3`.
@@ -95,7 +95,8 @@ run summary (row counts per layer)
   reconciliation: 40/40 checks ok
 
 reports written to out\: run_summary.json, quality_report.json, quarantine.jsonl, dim_customer.json, lineage.mmd
-reopened days written to outeopened_days.json: batch1 0, batch2 10, replay batch2 0, full replay 0
+reopened days written to out
+eopened_days.json: batch1 0, batch2 10, replay batch2 0, full replay 0
 freshness at 2026-01-21T12:00:00Z (limit 48 h): bronze 36.0 h ok, silver 36.0 h ok
 freshness at 2026-01-25T00:00:00Z (limit 48 h): bronze 120.0 h STALE, silver 120.0 h STALE
 schema drift, orders.jsonl -> orders_batch2.jsonl: added    promo_code; changed  order_ts: string -> timestamp
@@ -115,7 +116,9 @@ schema drift, orders.jsonl -> orders_batch2.jsonl: added    promo_code; changed 
 | `src/lakehouse/run_summary.py` | Per-layer row counts and reconciliation checks |
 | `src/lakehouse/schema_drift.py` | Schema drift report between two JSON Lines files |
 | `src/lakehouse/freshness.py` | Freshness check: lag of the newest row against a limit |
-| `contracts/orders.schema.json` | The order data contract |
+| `src/lakehouse/contract_diff.py` | Compare two contract versions and flag breaking changes |
+| `contracts/orders.schema.json` | The order data contract, version 1 |
+| `contracts/orders.v2.schema.json` | Version 2: adds an optional `promo_code` |
 | `docs/lineage.md` | Generated lineage diagram |
 | `src/pipelines/orders_pipeline.py` | Lakeflow Declarative Pipeline that calls the same rules |
 | `databricks.yml`, `resources/` | Asset Bundle: serverless pipeline plus a paused daily job |
@@ -123,6 +126,7 @@ schema drift, orders.jsonl -> orders_batch2.jsonl: added    promo_code; changed 
 | `docs/architecture.md` | Mermaid diagram, table list and grant matrix |
 | `docs/serverless-firewalled-storage.md` | Why serverless gets a 403 on firewalled storage, and the NCC fix |
 | `tests/` | `unittest` tests for every module and the pipeline file |
+| `tests/stubs/` | Fake `dlt` and `pyspark` modules for the pipeline wiring test |
 | `demo.py` | One-command local run with row reconciliation; part 2 writes reports to `out/` |
 
 ## Features
@@ -278,6 +282,54 @@ no file holds a secret-like string, and the secret scanner catches planted
 samples. These are regular expressions on text, not a parser. They do not
 replace `terraform validate`, which runs only in CI. No `plan` or `apply` ran.
 
+### Contract versions
+
+`contracts/orders.v2.schema.json` adds one optional property, `promo_code`.
+`cd src && py -3 -m lakehouse.contract_diff ../contracts/orders.schema.json ../contracts/orders.v2.schema.json`
+lists each change as `compatible` or `breaking` and exits 1 when any change
+is breaking. Compatible: add an optional property, widen an enum, make a
+property optional. Breaking: remove a property, add a required property,
+make an optional property required, narrow an enum (including adding an enum
+where there was none), or change a type. Nested properties, `items` and
+local `$ref` are compared by path, for example `$.address.zip`. Exit 2 means
+a file cannot be read or is not a usable contract. The demo prints the
+v1 to v2 result.
+
+### SCD2 checks and reopen
+
+`scd2.check(dim)` returns `(key, rule, message)` problems: `overlap` (a row
+starts before the previous row ends, or follows an open row), `gap` (a
+row starts after the previous row ends) and `open` (more than one open row
+for a key, or `is_current` disagrees with `valid_to`). The demo asserts that
+`gold.dim_customer` has none.
+`apply_snapshot(..., reopen=True)` handles a key that returns after
+`close_missing=True` closed it. If its tracked values are unchanged, its last
+row opens again (stat `reopened`) and no gap appears. If they changed, the key
+gets a new row at the snapshot date and `check` reports the gap. The default
+`reopen=False` keeps the old behavior, including the stats keys.
+
+### Pipeline wiring test with stubs
+
+`tests/stubs/` holds fake `dlt` and `pyspark` modules.
+`tests/test_pipeline_wiring.py` imports `src/pipelines/orders_pipeline.py`
+against them and records what it declares: every `lineage.TRANSFORMS`
+dataset once, with the name and comment from `lineage.table_args`; the warn,
+drop and fail expectations on `orders_clean`; and the auto CDC flow from
+`orders_clean` to `silver.orders` on `incremental.KEYS`. The stubs run no
+dataset function. This is not tested: execution on Databricks, and that the
+real `dlt` API accepts these calls.
+
+### Terraform variable validation
+
+`location` accepts only a list of Azure regions. A new `storage_account_name`
+variable (default empty, which keeps the name `st<prefix>lake`) accepts 3 to 24
+lowercase letters or digits. Four outputs name the grant targets:
+`grant_target_external_location`, `grant_target_catalog`,
+`grant_target_schemas` and `grant_target_landing_volume`. Three static tests
+read the text. `terraform validate` in GitHub Actions is the only real check.
+Not verified: `plan` and `apply`, and `terraform validate` on this machine
+(Terraform is not installed).
+
 ## Deploy outline (not tested)
 
 1. `cd terraform`, copy `terraform.tfvars.example` to `terraform.tfvars`, fill in real values.
@@ -322,6 +374,10 @@ replace `terraform validate`, which runs only in CI. No `plan` or `apply` ran.
 - Schema drift reads the whole file into memory and infers the type from values, not from a declared schema. A field whose values mix types is `string`.
 - The freshness check needs the caller to pass `now`. It does not read a clock.
 - The static infrastructure checks match text patterns. A change in formatting can make them fail without a real problem.
+- Contract diff compares properties, types, enums and required lists only. It ignores patterns, ranges, `additionalProperties` and `oneOf`.
+- `reopen=True` does not backdate a returning key whose values changed, so `scd2.check` reports that gap.
+- The pipeline wiring test checks declarations against fake modules. A real `dlt` version can still reject them.
+- The new Terraform validation blocks and outputs are checked as text locally and by `terraform validate` in CI only.
 
 ## License
 

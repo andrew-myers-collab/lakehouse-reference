@@ -97,3 +97,12 @@ def merge(target_rows, incoming_rows, lateness=LATENESS):
         "target_rows": len(after),
     }
     return [after[k] for k in sorted(after)], stats
+
+
+def reopened_days(merge_stats):
+    """Return the sorted, unique ISO order dates that gold must rebuild.
+
+    Reads the reopened_dates list of a merge stats dict. A missing or empty
+    list gives an empty result.
+    """
+    return sorted(set(merge_stats.get("reopened_dates") or ()))

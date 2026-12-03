@@ -7,6 +7,14 @@ variable "location" {
   description = "Azure region for all resources."
   type        = string
   default     = "eastus2"
+
+  validation {
+    condition = contains(
+      ["eastus", "eastus2", "centralus", "northcentralus", "southcentralus", "westus2", "westus3", "northeurope", "westeurope"],
+      var.location
+    )
+    error_message = "Use one of the listed Azure regions."
+  }
 }
 
 variable "prefix" {
@@ -17,6 +25,17 @@ variable "prefix" {
   validation {
     condition     = can(regex("^[a-z0-9]{3,12}$", var.prefix))
     error_message = "Use 3 to 12 lower-case letters or digits."
+  }
+}
+
+variable "storage_account_name" {
+  description = "Storage account name. Leave empty to use st<prefix>lake."
+  type        = string
+  default     = ""
+
+  validation {
+    condition     = var.storage_account_name == "" || can(regex("^[a-z0-9]{3,24}$", var.storage_account_name))
+    error_message = "Use 3 to 24 lower-case letters or digits, or leave the value empty."
   }
 }
 

@@ -19,7 +19,7 @@ ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT / "src"))
 
 from lakehouse import (  # noqa: E402
-    contract, freshness, generate_orders, incremental, lineage, quality, run_summary, scd2,
+    contract, contract_diff, freshness, generate_orders, incremental, lineage, quality, run_summary, scd2,
     schema_drift, transforms,
 )
 
@@ -168,6 +168,18 @@ def part_two(raw, args, out_dir):
         schema_drift.infer_types(raw), schema_drift.infer_types(batch2_raw))
     print("schema drift, orders.jsonl -> orders_batch2.jsonl: "
           + "; ".join(schema_drift.format_report(drift)))
+
+    # Contract versions: v1 -> v2 adds an optional promo_code.
+    v1, v2 = schema, contract.load(ROOT / "contracts" / "orders.v2.schema.json")
+    changes = contract_diff.diff(v1, v2)
+    print(f"contract diff {v1['$id']} -> {v2['$id']}: {len(changes)} change(s), "
+          f"{sum(k == 'breaking' for k, _, _ in changes)} breaking ("
+          + "; ".join(f"{p} {m}" for _, p, m in changes) + ")")
+
+    # SCD2 soundness check: no gap, no overlap, one open row per key.
+    problems = scd2.check(dim)
+    print(f"scd2 check on gold.dim_customer: {len(problems)} problem(s)")
+    assert not problems, problems
     return summary
 
 

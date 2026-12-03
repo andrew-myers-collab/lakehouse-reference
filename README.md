@@ -24,7 +24,7 @@ Needs Python 3.10 or later. No packages to install.
 
 ```
 py -3 demo.py                                  # generate data, run both parts, write out/
-py -3 -m unittest discover -s tests -v         # 95 tests
+py -3 -m unittest discover -s tests -v         # 116 tests
 ```
 
 On macOS or Linux, use `python3` in place of `py -3`.
@@ -93,6 +93,12 @@ run summary (row counts per layer)
   replay batch2       559      0      0      0      0      0      0      0      0    507
   full replay         559    559     16      2    541      0      0     21      0    507
   reconciliation: 40/40 checks ok
+
+reports written to out\: run_summary.json, quality_report.json, quarantine.jsonl, dim_customer.json, lineage.mmd
+reopened days written to outeopened_days.json: batch1 0, batch2 10, replay batch2 0, full replay 0
+freshness at 2026-01-21T12:00:00Z (limit 48 h): bronze 36.0 h ok, silver 36.0 h ok
+freshness at 2026-01-25T00:00:00Z (limit 48 h): bronze 120.0 h STALE, silver 120.0 h STALE
+schema drift, orders.jsonl -> orders_batch2.jsonl: added    promo_code; changed  order_ts: string -> timestamp
 ```
 
 ## Layout
@@ -107,6 +113,8 @@ run summary (row counts per layer)
 | `src/lakehouse/scd2.py` | Type 2 customer dimension |
 | `src/lakehouse/lineage.py` | Dataset definitions and the Mermaid lineage generator |
 | `src/lakehouse/run_summary.py` | Per-layer row counts and reconciliation checks |
+| `src/lakehouse/schema_drift.py` | Schema drift report between two JSON Lines files |
+| `src/lakehouse/freshness.py` | Freshness check: lag of the newest row against a limit |
 | `contracts/orders.schema.json` | The order data contract |
 | `docs/lineage.md` | Generated lineage diagram |
 | `src/pipelines/orders_pipeline.py` | Lakeflow Declarative Pipeline that calls the same rules |
@@ -227,6 +235,49 @@ Python and compare the result with `daily_revenue` and `customer_summary`,
 and parse the pipeline file to check that it reads the spec. The Spark
 execution is not tested.
 
+### Schema drift report
+
+From `src`, run `py -3 -m lakehouse.schema_drift OLD.jsonl NEW.jsonl`. It prints
+`added`, `removed` and `changed` fields. The exit code is 1 for a removed or
+type-changed field, 2 for an unreadable file, and 0 otherwise. The type of a
+field comes from its values: `int`, `decimal`, `string`, `timestamp` or `null`.
+A string like `"25.00"` is a decimal, and an ISO 8601 string is a timestamp. A
+string of digits only stays a string. Nulls are ignored, so a field that is
+only null never counts as a change. `int` with `decimal` is `decimal`; any
+other mix is `string`. On the demo data, `orders.jsonl` to `orders_batch2.jsonl`
+shows `added promo_code` and `changed order_ts: string -> timestamp`. The
+second line appears because batch 1 holds four unparseable `order_ts` values,
+so its type is `string`. The demo prints this result. Local only; the pipeline
+does not call it.
+
+### Freshness check
+
+`freshness.check(rows, now, max_lag_hours, field="_ingested_at")` returns the
+newest timestamp, the lag in hours and `ok`. A lag equal to the limit is ok. A
+table with no usable timestamp is not ok. A timestamp in the future gives a
+lag of zero. `run_summary.layer_counts(..., now=...)` adds a `freshness` entry,
+and `reconcile` then adds the checks `freshness bronze` and `freshness silver`.
+Without `now`, the ten checks stay and the output has no new keys. The demo
+does not pass `now` to the run summary, so its count stays at 40 checks. It
+prints two separate freshness lines instead, one fresh and one stale.
+
+### Reopened days report
+
+`incremental.reopened_days(merge_stats)` returns the sorted, unique order dates
+that gold must rebuild because late rows changed them. Demo part 2 writes
+`out/reopened_days.json` with one list per run. Batch 2 reopens 10 days. The
+first load and both replays reopen none. This is the same list the demo
+already prints, as a file that a downstream job can read.
+
+### Static infrastructure checks
+
+`tests/test_infra_static.py` reads the `.tf` and `.yml` files as text and
+checks six things: the storage firewall default is `Deny`, shared keys are
+off, every schema has a `databricks_grants` block, the bundle job is paused,
+no file holds a secret-like string, and the secret scanner catches planted
+samples. These are regular expressions on text, not a parser. They do not
+replace `terraform validate`, which runs only in CI. No `plan` or `apply` ran.
+
 ## Deploy outline (not tested)
 
 1. `cd terraform`, copy `terraform.tfvars.example` to `terraform.tfvars`, fill in real values.
@@ -267,6 +318,10 @@ execution is not tested.
 - `silver.orders_late` uses a window with no partition, which runs on one task. Partitioning it by order date would change the result: a row would then see only the newest `order_ts` of its own day, so no row would ever be late. A correct fix needs a different design.
 - `gold.dim_customer` needs pandas on the cluster (`applyInPandas`). Databricks runtimes include it.
 - The demo keeps the silver target and the watermarks in memory. A real run keeps them in the table and the checkpoint.
+
+- Schema drift reads the whole file into memory and infers the type from values, not from a declared schema. A field whose values mix types is `string`.
+- The freshness check needs the caller to pass `now`. It does not read a clock.
+- The static infrastructure checks match text patterns. A change in formatting can make them fail without a real problem.
 
 ## License
 

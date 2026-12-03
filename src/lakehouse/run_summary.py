@@ -8,14 +8,20 @@ good only when every check is ok.
 import json
 from decimal import Decimal
 
+from . import freshness
 from .transforms import NON_REVENUE_STATUSES
 
 
 def layer_counts(*, batch, bronze, contract, new_rows, rejects, quality, merge_stats,
-                 target_before, target_after, daily, customers):
-    """Return a flat dict of counts and totals for one batch run."""
+                 target_before, target_after, daily, customers,
+                 now=None, max_lag_hours=24):
+    """Return a flat dict of counts and totals for one batch run.
+
+    When `now` is given, the dict also has a "freshness" entry with the
+    bronze and silver lag, and reconcile adds two freshness checks.
+    """
     revenue_rows = [r for r in target_after if r["status"] not in NON_REVENUE_STATUSES]
-    return {
+    counts = {
         "batch": batch,
         "bronze_rows": len(bronze),
         "contract_checked": contract["checked"],
@@ -42,6 +48,12 @@ def layer_counts(*, batch, bronze, contract, new_rows, rejects, quality, merge_s
         "gold_customer_orders": sum(c["orders"] for c in customers),
         "gold_customer_revenue": sum((c["revenue"] for c in customers), Decimal("0.00")),
     }
+    if now is not None:
+        counts["freshness"] = {
+            "bronze": freshness.check(bronze, now, max_lag_hours),
+            "silver": freshness.check(target_after, now, max_lag_hours, field="ingested_at"),
+        }
+    return counts
 
 
 def reconcile(c):
@@ -49,7 +61,7 @@ def reconcile(c):
     def chk(name, left, right):
         return {"check": name, "left": left, "right": right, "ok": left == right}
 
-    return [
+    checks = [
         chk("contract saw every bronze row", c["contract_checked"], c["bronze_rows"]),
         chk("bronze = new + skipped by watermark",
             c["bronze_rows"], c["new_rows"] + c["old_rows_skipped"]),
@@ -65,6 +77,11 @@ def reconcile(c):
         chk("gold daily revenue = silver revenue", c["gold_daily_revenue"], c["silver_revenue"]),
         chk("gold customer revenue = silver revenue", c["gold_customer_revenue"], c["silver_revenue"]),
     ]
+    # Freshness checks: left is the lag in hours, right is the limit.
+    for layer, f in c.get("freshness", {}).items():
+        checks.append({"check": f"freshness {layer}", "left": f["lag_hours"],
+                       "right": f["max_lag_hours"], "ok": f["ok"]})
+    return checks
 
 
 def build(batches):
